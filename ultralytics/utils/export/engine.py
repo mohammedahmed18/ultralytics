@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import types
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -41,6 +42,25 @@ def best_onnx_opset(onnx: types.ModuleType, cuda: bool = False) -> int:
             "2.8": 23,
         }.get(version, 12)
     return min(opset, onnx.defs.onnx_opset_version())
+
+
+@lru_cache(maxsize=8)
+def tensorrt_supports_fast_fp16(device: str = "cuda:0") -> bool:
+    """Return whether the selected TensorRT device reports fast native FP16 support."""
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+
+    try:
+        import tensorrt as trt
+    except ImportError:
+        check_tensorrt()
+        import tensorrt as trt
+
+    with torch.cuda.device(device):
+        logger = trt.Logger(trt.Logger.ERROR)
+        builder = trt.Builder(logger)
+        return bool(builder.platform_has_fast_fp16)
 
 
 @ThreadingLocked()

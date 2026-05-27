@@ -77,7 +77,7 @@ import numpy as np
 import torch
 
 from ultralytics import __version__
-from ultralytics.cfg import TASK2CALIBRATIONDATA, TASK2DATA, get_cfg
+from ultralytics.cfg import TASK2CALIBRATIONDATA, TASK2DATA, cfg2dict, get_cfg
 from ultralytics.data import build_dataloader, build_yolo_dataset
 from ultralytics.data.dataset import YOLODataset
 from ultralytics.data.utils import check_cls_dataset, check_det_dataset
@@ -272,6 +272,7 @@ class Exporter:
             overrides (dict, optional): Configuration overrides.
             _callbacks (dict, optional): Dictionary of callback functions.
         """
+        self.raw_overrides = cfg2dict(overrides) if overrides else {}
         self.args = get_cfg(cfg, overrides)
         self.callbacks = _callbacks or callbacks.get_default_callbacks()
         callbacks.add_integration_callbacks(self)
@@ -316,6 +317,21 @@ class Exporter:
             LOGGER.warning("Exporting on CPU while CUDA is available, setting device=0 for faster export on GPU.")
             self.args.device = "0"  # update device to "0"
         self.device = select_device("cpu" if self.args.device is None else self.args.device)
+        if (
+            fmt == "engine"
+            and "half" not in self.raw_overrides
+            and not self.args.half
+            and not self.args.int8
+            and self.device.type == "cuda"
+        ):
+            from ultralytics.utils.export.engine import tensorrt_supports_fast_fp16
+
+            if tensorrt_supports_fast_fp16(str(self.device)):
+                self.args.half = True
+                LOGGER.info(
+                    "TensorRT export defaults to half=True on this GPU for faster steady-state inference. "
+                    "Pass half=False to keep an FP32 engine."
+                )
 
         # Argument compatibility checks
         fmt_keys = dict(zip(fmts_dict["Argument"], fmts_dict["Arguments"]))[fmt]

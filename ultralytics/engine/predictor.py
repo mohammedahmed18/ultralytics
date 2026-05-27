@@ -148,6 +148,8 @@ class BasePredictor:
         self.transforms = None
         self.callbacks = _callbacks or callbacks.get_default_callbacks()
         self.txt_path = None
+        self._phase_profilers = None
+        self._phase_profiler_device = None
         self._lock = threading.Lock()  # for automatic thread-safe inference
         callbacks.add_integration_callbacks(self)
 
@@ -276,6 +278,22 @@ class BasePredictor:
                 LOGGER.warning(STREAM_WARNING)
         self.vid_writer = {}
 
+    def _get_phase_profilers(self):
+        """Reuse the three per-phase profilers across predict calls on the same device."""
+        device_key = str(self.device)
+        if self._phase_profilers is None or self._phase_profiler_device != device_key:
+            self._phase_profilers = ops.Profile.bind_sequence(
+                (
+                    ops.Profile(device=self.device, defer_cuda=True),
+                    ops.Profile(device=self.device, defer_cuda=True),
+                    ops.Profile(device=self.device, defer_cuda=True),
+                )
+            )
+            self._phase_profiler_device = device_key
+        for profiler in self._phase_profilers:
+            profiler.reset()
+        return self._phase_profilers
+
     @smart_inference_mode()
     def stream_inference(self, source=None, model=None, *args, **kwargs):
         """Stream inference on input source and save results to file.
@@ -317,11 +335,7 @@ class BasePredictor:
                 self.done_warmup = True
 
             self.seen, self.windows, self.batch = 0, [], None
-            profilers = (
-                ops.Profile(device=self.device),
-                ops.Profile(device=self.device),
-                ops.Profile(device=self.device),
-            )
+            profilers = self._get_phase_profilers()
             self.run_callbacks("on_predict_start")
             for batch in self.dataset:
                 self.batch = batch
@@ -343,6 +357,7 @@ class BasePredictor:
                 with profilers[2]:
                     self.results = self.postprocess(preds, im, im0s)
                 self.run_callbacks("on_predict_postprocess_end")
+                ops.Profile.finalize_sequence(profilers)
 
                 # Visualize, save, write results
                 n = len(im0s)

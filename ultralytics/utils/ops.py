@@ -57,6 +57,8 @@ class Profile(contextlib.ContextDecorator):
         self._host_end = None
         self._start_event = None
         self._end_event = None
+        self._sequence_state = None
+        self._sequence_index = None
 
     @property
     def dt(self):
@@ -82,15 +84,64 @@ class Profile(contextlib.ContextDecorator):
         """Set accumulated elapsed time in seconds."""
         self._t = value
 
+    def reset(self):
+        """Clear accumulated timings while keeping reusable CUDA timing objects alive."""
+        if self._pending:
+            self.finalize()
+        self._t = 0.0
+        self._dt = 0.0
+        self._host_start = self._host_end = None
+        if self._sequence_state is not None:
+            self._sequence_state["host_start"] = None
+            self._sequence_state["stream"] = None
+        return self
+
+    @classmethod
+    def bind_sequence(cls, profilers):
+        """Bind profilers into one ordered deferred-CUDA sequence."""
+        profilers = tuple(profilers)
+        state = {"profilers": profilers, "host_start": None, "start_event": None, "stream": None}
+        for i, profiler in enumerate(profilers):
+            profiler._sequence_state = state
+            profiler._sequence_index = i
+        return profilers
+
+    def _ensure_event(self, attr: str):
+        """Create a CUDA event lazily so repeated calls can reuse it."""
+        event = getattr(self, attr)
+        if event is None:
+            event = torch.cuda.Event(enable_timing=True)
+            setattr(self, attr, event)
+        return event
+
+    def _get_record_stream(self):
+        """Return the cached sequence stream, resolving it once per ordered sequence."""
+        if self._sequence_state is None:
+            return None
+        stream = self._sequence_state["stream"]
+        if stream is None:
+            stream = torch.cuda.current_stream(self.device)
+            self._sequence_state["stream"] = stream
+        return stream
+
     def __enter__(self):
         """Start timing."""
         if self._pending:
             self.finalize()
         if self.defer_cuda:
-            self._host_start = time.perf_counter()
-            self._start_event = torch.cuda.Event(enable_timing=True)
-            self._end_event = torch.cuda.Event(enable_timing=True)
-            self._start_event.record()
+            if self._sequence_state is not None:
+                if self._sequence_index == 0:
+                    self._host_start = time.perf_counter()
+                    self._sequence_state["host_start"] = self._host_start
+                    self._sequence_state["start_event"] = self._ensure_event("_start_event")
+                    self._sequence_state["start_event"].record(self._get_record_stream())
+                else:
+                    self._host_start = None
+                self._ensure_event("_end_event")
+            else:
+                self._host_start = time.perf_counter()
+                self._ensure_event("_start_event").record()
+                self._ensure_event("_end_event")
         else:
             self.start = self.time()
         return self
@@ -99,7 +150,11 @@ class Profile(contextlib.ContextDecorator):
         """Stop timing."""
         if self.defer_cuda:
             self._host_end = time.perf_counter()
-            self._end_event.record()
+            stream = self._get_record_stream()
+            if stream is None:
+                self._ensure_event("_end_event").record()
+            else:
+                self._ensure_event("_end_event").record(stream)
             self._pending = True
         else:
             self.dt = self.time() - self.start  # delta-time
@@ -114,12 +169,17 @@ class Profile(contextlib.ContextDecorator):
         if not self._pending:
             return self._dt
 
+        if self._sequence_state is not None:
+            pending = [p for p in self._sequence_state["profilers"] if getattr(p, "_pending", False)]
+            if pending:
+                self.finalize_sequence(self._sequence_state["profilers"])
+                return self._dt
+
         self._end_event.synchronize()
         self._dt = max(self._host_end - self._host_start, self._start_event.elapsed_time(self._end_event) / 1e3)
         self._t += self._dt
         self._pending = False
         self._host_start = self._host_end = None
-        self._start_event = self._end_event = None
         return self._dt
 
     @classmethod
@@ -128,6 +188,31 @@ class Profile(contextlib.ContextDecorator):
         pending = [p for p in profilers if getattr(p, "_pending", False)]
         if not pending:
             return
+
+        sequence_state = pending[0]._sequence_state
+        if (
+            sequence_state is not None
+            and all(p.defer_cuda and p._sequence_state is sequence_state for p in pending)
+            and sequence_state["host_start"] is not None
+            and sequence_state["start_event"] is not None
+        ):
+            pending[-1]._end_event.synchronize()
+            previous_host_end = sequence_state["host_start"]
+            previous_event = sequence_state["start_event"]
+            for profiler in pending:
+                host_end = profiler._host_end
+                profiler._dt = max(
+                    max(0.0, host_end - previous_host_end), previous_event.elapsed_time(profiler._end_event) / 1e3
+                )
+                profiler._t += profiler._dt
+                profiler._pending = False
+                profiler._host_start = profiler._host_end = None
+                previous_host_end = host_end
+                previous_event = profiler._end_event
+            sequence_state["host_start"] = None
+            sequence_state["stream"] = None
+            return
+
         if len(pending) == 1 or any(not p.defer_cuda for p in pending):
             for profiler in pending:
                 profiler.finalize()
@@ -151,7 +236,6 @@ class Profile(contextlib.ContextDecorator):
             profiler._t += profiler._dt
             profiler._pending = False
             profiler._host_start = profiler._host_end = None
-            profiler._start_event = profiler._end_event = None
             completion = next_completion
 
     def time(self):

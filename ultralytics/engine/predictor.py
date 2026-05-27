@@ -317,9 +317,9 @@ class BasePredictor:
 
             self.seen, self.windows, self.batch = 0, [], None
             profilers = (
-                ops.Profile(device=self.device),
-                ops.Profile(device=self.device),
-                ops.Profile(device=self.device),
+                ops.Profile(device=self.device, defer_cuda=True),
+                ops.Profile(device=self.device, defer_cuda=True),
+                ops.Profile(device=self.device, defer_cuda=True),
             )
             self.run_callbacks("on_predict_start")
             for batch in self.dataset:
@@ -342,6 +342,7 @@ class BasePredictor:
                 with profilers[2]:
                     self.results = self.postprocess(preds, im, im0s)
                 self.run_callbacks("on_predict_postprocess_end")
+                ops.Profile.finalize_sequence(profilers)
 
                 # Visualize, save, write results
                 n = len(im0s)

@@ -18,8 +18,9 @@ from ultralytics.utils import NOT_MACOS14
 class Profile(contextlib.ContextDecorator):
     """Ultralytics Profile class for timing code execution.
 
-    Use as a decorator with @Profile() or as a context manager with 'with Profile():'. Provides accurate timing
-    measurements with CUDA synchronization support for GPU operations.
+    Use as a decorator with @Profile() or as a context manager with 'with Profile():'. By default CUDA timings use
+    device synchronization for wall-clock timings. For ordered GPU phase measurements, `defer_cuda=True` records CUDA
+    events and resolves them later with `finalize_sequence()` to avoid synchronizing at every phase boundary.
 
     Attributes:
         t (float): Accumulated time in seconds.
@@ -38,30 +39,120 @@ class Profile(contextlib.ContextDecorator):
         ...     time.sleep(0.1)
     """
 
-    def __init__(self, t: float = 0.0, device: torch.device | None = None):
+    def __init__(self, t: float = 0.0, device: torch.device | None = None, defer_cuda: bool = False):
         """Initialize the Profile class.
 
         Args:
             t (float): Initial accumulated time in seconds.
-            device (torch.device, optional): Device used for model inference to enable CUDA synchronization.
+            device (torch.device, optional): Device used for model inference to enable CUDA timing.
+            defer_cuda (bool): Use deferred CUDA-event timing. Call `finalize_sequence()` before reading `dt`.
         """
-        self.t = t
+        self._t = t
+        self._dt = 0.0
         self.device = device
         self.cuda = bool(device and str(device).startswith("cuda"))
+        self.defer_cuda = self.cuda and defer_cuda
+        self._pending = False
+        self._host_start = None
+        self._host_end = None
+        self._start_event = None
+        self._end_event = None
+
+    @property
+    def dt(self):
+        """Return the most recent delta-time in seconds."""
+        if self._pending:
+            self.finalize()
+        return self._dt
+
+    @dt.setter
+    def dt(self, value: float):
+        """Set the most recent delta-time in seconds."""
+        self._dt = value
+
+    @property
+    def t(self):
+        """Return accumulated elapsed time in seconds."""
+        if self._pending:
+            self.finalize()
+        return self._t
+
+    @t.setter
+    def t(self, value: float):
+        """Set accumulated elapsed time in seconds."""
+        self._t = value
 
     def __enter__(self):
         """Start timing."""
-        self.start = self.time()
+        if self._pending:
+            self.finalize()
+        if self.defer_cuda:
+            self._host_start = time.perf_counter()
+            self._start_event = torch.cuda.Event(enable_timing=True)
+            self._end_event = torch.cuda.Event(enable_timing=True)
+            self._start_event.record()
+        else:
+            self.start = self.time()
         return self
 
     def __exit__(self, type, value, traceback):
         """Stop timing."""
-        self.dt = self.time() - self.start  # delta-time
-        self.t += self.dt  # accumulate dt
+        if self.defer_cuda:
+            self._host_end = time.perf_counter()
+            self._end_event.record()
+            self._pending = True
+        else:
+            self.dt = self.time() - self.start  # delta-time
+            self.t += self.dt  # accumulate dt
 
     def __str__(self):
         """Return a human-readable string representing the accumulated elapsed time."""
         return f"Elapsed time is {self.t} s"
+
+    def finalize(self):
+        """Resolve a deferred CUDA timing measurement."""
+        if not self._pending:
+            return self._dt
+
+        self._end_event.synchronize()
+        self._dt = max(self._host_end - self._host_start, self._start_event.elapsed_time(self._end_event) / 1e3)
+        self._t += self._dt
+        self._pending = False
+        self._host_start = self._host_end = None
+        self._start_event = self._end_event = None
+        return self._dt
+
+    @classmethod
+    def finalize_sequence(cls, profilers):
+        """Resolve one ordered sequence of deferred CUDA timings with a single synchronization."""
+        pending = [p for p in profilers if getattr(p, "_pending", False)]
+        if not pending:
+            return
+        if len(pending) == 1 or any(not p.defer_cuda for p in pending):
+            for profiler in pending:
+                profiler.finalize()
+            return
+
+        same_device = all(str(p.device) == str(pending[0].device) for p in pending)
+        if not same_device:
+            for profiler in pending:
+                profiler.finalize()
+            return
+
+        pending[-1]._end_event.synchronize()
+        ref_host_start = pending[0]._host_start
+        ref_start_event = pending[0]._start_event
+        completion = 0.0
+        for profiler in pending:
+            host_completion = max(0.0, profiler._host_end - ref_host_start)
+            gpu_completion = ref_start_event.elapsed_time(profiler._end_event) / 1e3
+            next_completion = max(host_completion, gpu_completion)
+            profiler._dt = max(0.0, next_completion - completion)
+            profiler._t += profiler._dt
+            profiler._pending = False
+            profiler._host_start = profiler._host_end = None
+            profiler._start_event = profiler._end_event = None
+            completion = next_completion
 
     def time(self):
         """Get current time with CUDA synchronization if applicable."""
